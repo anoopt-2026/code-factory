@@ -154,6 +154,10 @@ def push_and_create_pull_request(
             "branch": branch,
         }
 
+    # Ensure base_branch is never the same as feature branch (e.g. KAN-12-7 into KAN-12-7)
+    if not base_branch or base_branch == branch:
+        base_branch = os.getenv("BASE_BRANCH", "main")
+
     # Open the Pull Request via GitHub API
     api_url = f"https://api.github.com/repos/{repo_slug}/pulls"
     headers = {

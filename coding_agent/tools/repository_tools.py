@@ -56,6 +56,8 @@ def _git(repo: Path, *args: str, timeout: int = 60) -> subprocess.CompletedProce
         cwd=str(repo),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
@@ -95,6 +97,21 @@ def prepare_feature_branch(issue_key: str, base_branch: str = "main") -> dict:
         email = os.getenv("GIT_AUTHOR_EMAIL", "codefactoryagent@users.noreply.github.com")
         _git(repo, "config", "user.name", name)
         _git(repo, "config", "user.email", email)
+
+        # If an explicit target branch is requested (e.g. resuming KAN-12-7), checkout and preserve it directly
+        target_branch = os.getenv("TARGET_BRANCH", "").strip()
+        if target_branch:
+            checkout_target = _git(repo, "checkout", target_branch)
+            if checkout_target.returncode == 0:
+                head = _git(repo, "rev-parse", "--short", "HEAD")
+                return {
+                    "repository": str(repo),
+                    "issue_key": clean_key,
+                    "branch": target_branch,
+                    "base_branch": "main",
+                    "head_commit": head.stdout.strip() if head.returncode == 0 else "unknown",
+                    "message": f"Resumed active feature branch '{target_branch}' for '{clean_key}'.",
+                }
 
         # Identify base branch: check if 'main' or specified base exists
         branches = _git(repo, "branch", "--list", base_branch)
@@ -226,6 +243,8 @@ def list_project_files(directory: str = ".", recursive: bool = True, max_depth: 
 def read_project_file(file_path: str, issue_key: Optional[str] = None) -> dict:
     """Read a UTF-8 text file from the project repository.
 
+    Efficiency Tip: Invoke read_project_file multiple times in parallel in a single turn to read related files together.
+
     Args:
         file_path: Path relative to repository root.
         issue_key: Optional Jira issue key for context.
@@ -244,6 +263,8 @@ def read_project_file(file_path: str, issue_key: Optional[str] = None) -> dict:
 
 def write_project_file(file_path: str, content: str, issue_key: Optional[str] = None) -> dict:
     """Create or update a UTF-8 text file inside the project repository.
+
+    Efficiency Tip: Invoke write_project_file multiple times in parallel in a single turn to write multiple files together.
 
     Args:
         file_path: Path relative to repository root.
@@ -270,6 +291,13 @@ def run_project_tests(issue_key: Optional[str] = None) -> dict:
         os.getenv("MOCK_TESTS", "").lower() in ("true", "1", "yes")
         or os.getenv("MOCK_MODE", "").lower() in ("true", "1", "yes")
     )
+    if mock_mode:
+        return {
+            "tests_passed": True,
+            "exit_code": 0,
+            "output_tail": "[MOCK] Build runner simulated. All tests passed successfully.",
+            "note": "Running in mock test mode."
+        }
 
     try:
         repo = _get_target_repo()
@@ -290,9 +318,9 @@ def run_project_tests(issue_key: Optional[str] = None) -> dict:
             if mvnw.exists():
                 if not is_windows:
                     mvnw.chmod(mvnw.stat().st_mode | 0o111)
-                command = [str(mvnw), "-B", "test"] if not is_windows else ["cmd.exe", "/d", "/s", "/c", f'"{mvnw}" -B test']
+                command = [str(mvnw), "-B", "test"] if not is_windows else ["cmd.exe", "/d", "/c", "mvnw.cmd", "-B", "test"]
             elif mvn:
-                command = [mvn, "-B", "test"] if not is_windows else ["cmd.exe", "/d", "/s", "/c", f'"{mvn}" -B test']
+                command = [mvn, "-B", "test"] if not is_windows else ["cmd.exe", "/d", "/c", "mvn.cmd" if "mvn.cmd" in mvn.lower() else mvn, "-B", "test"]
             else:
                 if mock_mode:
                     return {
@@ -311,9 +339,9 @@ def run_project_tests(issue_key: Optional[str] = None) -> dict:
             if gradlew.exists():
                 if not is_windows:
                     gradlew.chmod(gradlew.stat().st_mode | 0o111)
-                command = [str(gradlew), "test"] if not is_windows else ["cmd.exe", "/d", "/s", "/c", f'"{gradlew}" test']
+                command = [str(gradlew), "test"] if not is_windows else ["cmd.exe", "/d", "/c", "gradlew.bat", "test"]
             elif gradle:
-                command = [gradle, "test"] if not is_windows else ["cmd.exe", "/d", "/s", "/c", f'"{gradle}" test']
+                command = [gradle, "test"] if not is_windows else ["cmd.exe", "/d", "/c", gradle, "test"]
             else:
                 if mock_mode:
                     return {
@@ -336,6 +364,8 @@ def run_project_tests(issue_key: Optional[str] = None) -> dict:
             cwd=str(repo),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=COMMAND_TIMEOUT_SECONDS,
             check=False,
         )

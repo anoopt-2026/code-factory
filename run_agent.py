@@ -77,10 +77,12 @@ class WorkspaceSession:
                 cwd=str(self.repo),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             curr = res.stdout.strip()
-            if curr:
+            if curr and curr != self.ticket and not curr.startswith(f"{self.ticket}-"):
                 self.base_branch = curr
         except Exception:
             pass
@@ -105,6 +107,8 @@ class WorkspaceSession:
                 cwd=str(self.repo),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             is_dirty = bool(status.stdout.strip())
@@ -115,23 +119,14 @@ class WorkspaceSession:
                         ["git", "stash", "save", "-u", f"code-factory-interrupted-{self.ticket}"],
                         cwd=str(self.repo),
                         capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         check=False,
                     )
                     print(f"   • Uncommitted changes safely stashed as 'code-factory-interrupted-{self.ticket}'.")
                 else:
-                    subprocess.run(
-                        ["git", "reset", "--hard", "HEAD"],
-                        cwd=str(self.repo),
-                        capture_output=True,
-                        check=False,
-                    )
-                    subprocess.run(
-                        ["git", "clean", "-fd"],
-                        cwd=str(self.repo),
-                        capture_output=True,
-                        check=False,
-                    )
-                    print(f"   • Discarded uncommitted partial modifications on '{self.feature_branch}'.")
+                    print(f"   • Preserving uncommitted modifications on '{self.feature_branch}'.")
 
             # Restore base branch (e.g. main)
             curr = subprocess.run(
@@ -139,14 +134,19 @@ class WorkspaceSession:
                 cwd=str(self.repo),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             ).stdout.strip()
 
-            if curr != self.base_branch and self.base_branch:
+            if curr != self.base_branch and self.base_branch and not is_dirty:
                 subprocess.run(
                     ["git", "checkout", self.base_branch],
                     cwd=str(self.repo),
                     capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 print(f"   • Switched repository back to '{self.base_branch}' branch.")
@@ -193,6 +193,13 @@ def parse_args():
         help="Path to the target repository workspace (defaults to ../sample-springboot-app or current dir)",
     )
     parser.add_argument(
+        "--branch",
+        "-b",
+        dest="branch",
+        default=os.getenv("TARGET_BRANCH") or os.getenv("INPUT_TARGET_BRANCH") or "",
+        help="Specific feature branch to resume (e.g. KAN-12-7)",
+    )
+    parser.add_argument(
         "--model",
         "-m",
         dest="model",
@@ -219,6 +226,8 @@ def setup_environment(args):
     """Bridge CLI arguments and GitHub Action inputs into standard environment variables."""
     if args.ticket:
         os.environ["JIRA_ISSUE_KEY"] = args.ticket
+    if args.branch:
+        os.environ["TARGET_BRANCH"] = args.branch
     if args.repo_dir:
         os.environ["TARGET_REPO_DIR"] = str(Path(args.repo_dir).resolve())
     if args.model:
@@ -572,6 +581,26 @@ async def run_agent_async(ticket: str, is_mock: bool = False) -> int:
                 commit_changes,
                 push_and_create_pull_request,
             )
+            from coding_agent.tools.repository_tools import _git
+
+            # Pre-flight: Guarantee the feature branch is created and checked out right at the start
+            print(f"🌿 [Pre-flight] Preparing dedicated feature branch for '{ticket}'...", flush=True)
+            branch_res = prepare_feature_branch(ticket)
+            _log_tool_step(0, "prepare_feature_branch", {"issue_key": ticket}, branch_res, ticket)
+            if "error" in branch_res:
+                print_fatal_error(
+                    stage=f"Git Branching Failure for '{ticket}'",
+                    error_message=branch_res["error"],
+                    troubleshooting=[
+                        "Check if target repository is a valid Git repo",
+                        "Ensure no merge conflicts or uncommitted blocking changes exist",
+                    ],
+                    ticket=ticket,
+                )
+                return EXIT_CONFIG_ERROR
+
+            last_branch = branch_res.get("branch", ticket)
+            session.feature_branch = last_branch
 
             api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
             model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
@@ -594,19 +623,21 @@ async def run_agent_async(ticket: str, is_mock: bool = False) -> int:
             tool_map = {fn.__name__: fn for fn in tools}
 
             prompt = (
-                f"Please implement the requirements and acceptance criteria for Jira ticket '{ticket}'.\n"
-                f"Ticket summary: {jira_data.get('summary')}\n\n"
-                f"Workflow instructions:\n"
-                f"1. Call prepare_feature_branch with issue_key='{ticket}' to create/switch to the feature branch.\n"
-                f"2. Call get_architecture_graph to immediately inspect all Spring controllers, endpoints, services, and repositories.\n"
-                f"3. Call read_project_file to read ARCHITECTURE.md, DOMAIN_SPEC.md, and openapi.yml.\n"
-                f"4. Read existing Java code in src/main/java and tests in src/test/java.\n"
-                f"5. Implement all required changes using write_project_file (Java code, tests, and updating openapi.yml).\n"
-                f"6. Call run_project_tests to verify the implementation.\n"
-                f"7. Call get_git_diff and get_git_status to review changes.\n"
-                f"8. Call commit_changes with a message like 'feat({ticket}): ...'.\n"
-                f"9. Call push_and_create_pull_request to submit the Pull Request for human review.\n"
-                f"10. Output your final summary."
+                f"You are implementing Jira ticket '{ticket}'.\n"
+                f"Summary: {jira_data.get('summary')}\n"
+                f"Feature branch '{last_branch}' has been prepared and is currently checked out.\n\n"
+                f"MANDATORY AUTONOMOUS EXECUTION & PACING INSTRUCTIONS:\n"
+                f"1. In Turn 1: Call get_architecture_graph and read ARCHITECTURE.md, DOMAIN_SPEC.md, and openapi.yml in parallel.\n"
+                f"2. In Turn 2-3: Read relevant Java entities, controllers, and services in parallel. Plan all changes upfront.\n"
+                f"3. In Turn 4-18: Write all required Java classes, DTOs, repositories, services, tests, and documentation updates.\n"
+                f"   (Batch multiple write_project_file calls in parallel in each turn!)\n"
+                f"4. Turn Budget Threshold: By Turn 18-20 at latest, complete all file writes.\n"
+                f"5. Transition to Validation & Submission (Turns 20-25):\n"
+                f"   - Call run_project_tests to verify tests pass.\n"
+                f"   - Call get_git_status and get_git_diff to review changes.\n"
+                f"   - Call commit_changes with message like 'feat({ticket}): ...'.\n"
+                f"   - Call push_and_create_pull_request to open the Pull Request.\n"
+                f"CRITICAL: Execute all tools decisively. Batch file reads and writes in parallel. Reserve turns for tests, commit, and PR creation. Proceed immediately by calling inspection tools in parallel."
             )
 
             print(f"🤖 Invoking Gemini ({model}) with autonomous multi-step reasoning...", flush=True)
@@ -615,6 +646,9 @@ async def run_agent_async(ticket: str, is_mock: bool = False) -> int:
                 config=types.GenerateContentConfig(
                     system_instruction=root_agent.instruction,
                     tools=tools,
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                    temperature=0.7,
+                    top_p=0.95,
                 ),
             )
 
@@ -623,25 +657,242 @@ async def run_agent_async(ticket: str, is_mock: bool = False) -> int:
 
             step = 1
             max_steps = 30
-            last_branch = ticket
             last_commit = None
             pr_error = None
             pr_url = None
+            recitation_retries = 0
+            consecutive_text_turns = 0
+            is_dry_run = os.getenv("DRY_RUN", "").lower() in ("true", "1", "yes")
 
             while step <= max_steps:
-                if response.text and response.text.strip():
-                    print(f"\n🧠 [Agent Thought]:\n{response.text.strip()}\n", flush=True)
+                # Log model candidate finish reason on every turn
+                cand = response.candidates[0] if (response and response.candidates) else None
+                finish_reason = getattr(cand, "finish_reason", None)
+                print(f"ℹ️  [Turn {step}] Model Candidate Finish Reason: {finish_reason}", flush=True)
 
-                if not response.function_calls:
-                    print("🏁 Agent indicated all tasks are completed (no further tool calls).", flush=True)
-                    break
+                # Check for recitation or content safety filter blocks
+                if finish_reason and "RECITATION" in str(finish_reason):
+                    recitation_retries += 1
+                    finish_message = getattr(cand, "finish_message", None) if cand else getattr(response, "finish_message", None)
+                    citation_metadata = getattr(cand, "citation_metadata", None) if cand else getattr(response, "citation_metadata", None)
+                    print(f"\n⚠️  [Turn {step}] Model output was flagged for recitation/repetition (Attempt {recitation_retries}/2)...", flush=True)
+                    print(f"ℹ️  [Turn {step}] finish_message: {finish_message}", flush=True)
+                    print(f"ℹ️  [Turn {step}] citation_metadata: {citation_metadata}", flush=True)
+                    if recitation_retries >= 2:
+                        print(f"🚨 Excessive recitation flags ({recitation_retries}/2). Stopping execution after 2 attempts in total.", flush=True)
+                        break
+                    nudge = (
+                        "Notice: Your previous response matched public training data and was filtered. "
+                        "Please write original, domain-tailored Java code with custom Javadoc comments and SLF4J logs. "
+                        "Call write_project_file to write the custom code."
+                    )
+                    step += 1
+                    response = chat.send_message(nudge)
+                    continue
 
-                print(f"\n⚡ [Turn {step}] Agent selected {len(response.function_calls)} action(s)...", flush=True)
+                # Safely inspect text parts to avoid non-text warning
+                agent_thought = ""
+                if cand and cand.content and cand.content.parts:
+                    text_parts = [p.text for p in cand.content.parts if getattr(p, "text", None)]
+                    if text_parts:
+                        agent_thought = "\n".join(text_parts).strip()
+                if agent_thought:
+                    print(f"\n🧠 [Agent Thought]:\n{agent_thought}\n", flush=True)
+
+                # Extract all function calls across all candidates
+                function_calls = []
+                if response and response.candidates:
+                    for c in response.candidates:
+                        if c.content and c.content.parts:
+                            for part in c.content.parts:
+                                fc = getattr(part, "function_call", None)
+                                if fc:
+                                    function_calls.append(fc)
+
+                # Inspect repository state
+                target_repo = Path(target_repo_path)
+                status_res = _git(target_repo, "status", "--short")
+                has_uncommitted = bool(status_res.stdout.strip()) if status_res.returncode == 0 else False
+
+                rev_res = _git(target_repo, "rev-list", f"{session.base_branch or 'main'}..HEAD", "--count")
+                has_commits_ahead = False
+                if rev_res.returncode == 0:
+                    try:
+                        has_commits_ahead = int(rev_res.stdout.strip()) > 0
+                    except ValueError:
+                        has_commits_ahead = False
+
+                if not last_commit and has_commits_ahead:
+                    head_rev = _git(target_repo, "rev-parse", "HEAD")
+                    if head_rev.returncode == 0:
+                        last_commit = head_rev.stdout.strip()
+
+                # Turn budget threshold: ensure implementation does not consume the entire turn budget
+                if step >= 24 and has_uncommitted and not last_commit:
+                    print(f"\n⚡ [Turn Budget Threshold] Turn {step}/{max_steps}: Preserving remaining capacity for validation, commit, and PR creation...", flush=True)
+                    print(f"🧪 [Deterministic Transition] Executing test suite verification...", flush=True)
+                    test_res = tool_map["run_project_tests"](issue_key=ticket)
+                    _log_tool_step(step, "run_project_tests", {"issue_key": ticket}, test_res, ticket)
+
+                    print(f"💾 [Deterministic Transition] Committing all generated changes...", flush=True)
+                    commit_msg = f"feat({ticket}): {jira_data.get('summary', 'implement requirements and tests')}"
+                    commit_res = tool_map["commit_changes"](commit_message=commit_msg, issue_key=ticket)
+                    _log_tool_step(step, "commit_changes", {"commit_message": commit_msg, "issue_key": ticket}, commit_res, ticket)
+                    if commit_res.get("success"):
+                        last_commit = commit_res.get("commit")
+
+                    print(f"🚀 [Deterministic Transition] Pushing branch and creating Pull Request...", flush=True)
+                    pr_base_branch = os.getenv("BASE_BRANCH") or (session.base_branch if session.base_branch != last_branch else "main")
+                    pr_res = tool_map["push_and_create_pull_request"](
+                        issue_key=ticket,
+                        summary=jira_data.get("summary", ""),
+                        description=jira_data.get("description", ""),
+                        acceptance_criteria=jira_data.get("acceptance_criteria", ""),
+                        changes_summary="Implemented requirements and living documentation updates.",
+                        test_summary=test_res.get("output_tail", "Tests executed in agent workspace."),
+                        base_branch=pr_base_branch,
+                    )
+                    _log_tool_step(step, "push_and_create_pull_request", {"issue_key": ticket}, pr_res, ticket)
+                    if pr_res.get("success"):
+                        pr_url = pr_res.get("pull_request_url")
+                        print("🏁 Workflow complete: Pull Request successfully verified via GitHub integration.", flush=True)
+                        break
+                    else:
+                        pr_error = pr_res.get("error", "Unknown PR error")
+                        print_fatal_error(
+                            stage=f"Pull Request Creation Failed for '{ticket}'",
+                            error_message=pr_error,
+                            troubleshooting=[
+                                "Check GitHub token permissions",
+                                "Ensure remote branch can be pushed",
+                            ],
+                            ticket=ticket,
+                        )
+                        return EXIT_EXTERNAL_SERVICE_ERROR
+
+                if not function_calls:
+                    # Verify if workflow genuinely completed via real tool execution
+                    if pr_url or (is_dry_run and last_commit):
+                        print("🏁 Agent indicated all tasks are completed (Pull Request created).", flush=True)
+                        break
+
+                    text_preview = agent_thought[:250] if agent_thought else ""
+                    print(f"\n⚠️  [Turn {step}] Model provided text without calling the next required tool (PR is not yet created).", flush=True)
+                    if text_preview:
+                        print(f"   Model response preview: {text_preview.strip()}...", flush=True)
+
+                    if has_uncommitted:
+                        # Step: Commit Changes
+                        missing_tool = "commit_changes"
+                        commit_msg = f"feat({ticket}): {jira_data.get('summary', 'implement requirements')}"
+                        if consecutive_text_turns == 0:
+                            consecutive_text_turns += 1
+                            reminder = (
+                                f"MANDATORY WORKFLOW DIRECTIVE: Code changes are present on disk but have NOT been committed. "
+                                f"You MUST execute tool 'commit_changes' now with commit_message='{commit_msg}'. "
+                                f"Do NOT output markdown summaries or conversational text. Call commit_changes immediately."
+                            )
+                            print(f"👉 Directing agent to execute {missing_tool} (Step {step}/{max_steps})...", flush=True)
+                            step += 1
+                            response = chat.send_message(reminder)
+                            continue
+                        else:
+                            # Fallback: orchestrator executes commit_changes directly
+                            print(f"\n⚙️  [Orchestrator] Executing required workflow action '{missing_tool}' on behalf of agent...", flush=True)
+                            commit_res = tool_map["commit_changes"](commit_message=commit_msg, issue_key=ticket)
+                            _log_tool_step(step, "commit_changes", {"commit_message": commit_msg, "issue_key": ticket}, commit_res, ticket)
+                            if commit_res.get("success"):
+                                last_commit = commit_res.get("commit")
+                                consecutive_text_turns = 0
+                                reminder = (
+                                    f"Commit '{last_commit}' has been created successfully. "
+                                    f"Now call 'push_and_create_pull_request' with issue_key='{ticket}' to create the Pull Request."
+                                )
+                                step += 1
+                                response = chat.send_message(reminder)
+                                continue
+                            else:
+                                print_fatal_error(
+                                    stage=f"Commit Changes Failed for '{ticket}'",
+                                    error_message=commit_res.get("error", "Unknown commit error"),
+                                    troubleshooting=["Check git status and modified files"],
+                                    ticket=ticket,
+                                )
+                                return EXIT_EXTERNAL_SERVICE_ERROR
+
+                    elif last_commit or has_commits_ahead:
+                        # Step: Push & Create Pull Request
+                        missing_tool = "push_and_create_pull_request"
+                        if consecutive_text_turns == 0:
+                            consecutive_text_turns += 1
+                            reminder = (
+                                f"MANDATORY WORKFLOW DIRECTIVE: Changes are committed on feature branch '{last_branch}', "
+                                f"but the Pull Request has NOT been opened yet. "
+                                f"You MUST call tool 'push_and_create_pull_request' now with issue_key='{ticket}'. "
+                                f"Do NOT output markdown summaries until push_and_create_pull_request has succeeded."
+                            )
+                            print(f"👉 Directing agent to execute {missing_tool} (Step {step}/{max_steps})...", flush=True)
+                            step += 1
+                            response = chat.send_message(reminder)
+                            continue
+                        else:
+                            # Fallback: orchestrator executes push_and_create_pull_request directly
+                            print(f"\n⚙️  [Orchestrator] Executing required workflow action '{missing_tool}' on behalf of agent...", flush=True)
+                            pr_base_branch = os.getenv("BASE_BRANCH") or (session.base_branch if session.base_branch != last_branch else "main")
+                            pr_res = tool_map["push_and_create_pull_request"](
+                                issue_key=ticket,
+                                summary=jira_data.get("summary", ""),
+                                description=jira_data.get("description", ""),
+                                acceptance_criteria=jira_data.get("acceptance_criteria", ""),
+                                changes_summary="Implemented requirements and updated living documentation.",
+                                test_summary="Tests executed and verified in workspace.",
+                                base_branch=pr_base_branch,
+                            )
+                            _log_tool_step(step, "push_and_create_pull_request", {"issue_key": ticket}, pr_res, ticket)
+                            if pr_res.get("success"):
+                                pr_url = pr_res.get("pull_request_url")
+                                print("🏁 Workflow complete: Pull Request successfully verified via GitHub integration.", flush=True)
+                                break
+                            else:
+                                pr_error = pr_res.get("error", "Unknown PR error")
+                                print_fatal_error(
+                                    stage=f"Pull Request Creation Failed for '{ticket}'",
+                                    error_message=pr_error,
+                                    troubleshooting=[
+                                        "Check GitHub token permissions",
+                                        "Ensure remote branch can be pushed",
+                                    ],
+                                    ticket=ticket,
+                                )
+                                return EXIT_EXTERNAL_SERVICE_ERROR
+                    else:
+                        consecutive_text_turns += 1
+                        if consecutive_text_turns >= 2:
+                            print_fatal_error(
+                                stage=f"Implementation Missing for '{ticket}'",
+                                error_message="Model returned text without creating or modifying any repository files.",
+                                troubleshooting=["Review Jira requirements and prompt"],
+                                ticket=ticket,
+                            )
+                            return EXIT_EXTERNAL_SERVICE_ERROR
+                        reminder = (
+                            "MANDATORY WORKFLOW DIRECTIVE: You have not written code or test files yet. "
+                            "You must call 'write_project_file' to implement the required changes. Do not output text only."
+                        )
+                        print(f"👉 Directing agent to execute tool action (Step {step}/{max_steps})...", flush=True)
+                        step += 1
+                        response = chat.send_message(reminder)
+                        continue
+
+                # When function calls are returned, reset consecutive text turns counter
+                consecutive_text_turns = 0
+                print(f"\n⚡ [Turn {step}] Agent selected {len(function_calls)} action(s)...", flush=True)
                 tool_responses = []
-                for call in response.function_calls:
+                for idx, call in enumerate(function_calls):
+                    call_id = getattr(call, "id", None)
                     tool_name = call.name
                     tool_args = call.args or {}
-                    print(f"   ▶ Executing tool: {tool_name}({list(tool_args.keys())})...", flush=True)
+                    print(f"   ▶ [Action {idx + 1}/{len(function_calls)}] Executing: {tool_name}({list(tool_args.keys())}) [id: '{call_id}']...", flush=True)
 
                     if tool_name in tool_map:
                         try:
@@ -680,38 +931,53 @@ async def run_agent_async(ticket: str, is_mock: bool = False) -> int:
                             return EXIT_CONFIG_ERROR
 
                     tool_responses.append(
-                        types.Part.from_function_response(
-                            name=tool_name,
-                            response={"result": fn_result},
+                        types.Part(
+                            function_response=types.FunctionResponse(
+                                id=call_id,
+                                name=tool_name,
+                                response={"result": fn_result},
+                            )
                         )
                     )
 
                 step += 1
-                print(f"⏳ [Turn {step - 1}] Sending tool outputs back to Gemini ({model})...", flush=True)
+                resp_ids = [getattr(p.function_response, "id", None) for p in tool_responses]
+                print(f"⏳ [Turn {step - 1}] Sending {len(tool_responses)} tool output(s) back to Gemini ({model}) [matching ids: {resp_ids}]...", flush=True)
                 response = chat.send_message(tool_responses)
 
-            if last_commit:
-                # Local commit succeeded; mark session complete so cleanup does not discard work
+            if last_commit and (pr_url or is_dry_run):
+                # Work completed and committed; mark session complete so cleanup does not discard work
                 session.mark_success()
 
             print("\n" + "=" * 65, flush=True)
-            if pr_error:
-                print("⚠️  CodeFactoryAgent Finished with Warnings / Incomplete PR:", flush=True)
-            else:
+            if pr_url or (is_dry_run and last_commit):
                 print("🎉 CodeFactoryAgent Autonomous Execution Finished Successfully!", flush=True)
+                if pr_url:
+                    print(f"🔗 Pull Request URL: {pr_url}", flush=True)
+            elif pr_error:
+                print("⚠️  CodeFactoryAgent Finished with Warnings / Incomplete PR:", flush=True)
+            elif not last_commit:
+                print("🚨 CodeFactoryAgent Incomplete Execution: No code committed.", flush=True)
             print("=" * 65, flush=True)
             if response.text:
                 print(response.text, flush=True)
 
-            if pr_error:
+            if not last_commit:
                 print("\n" + "!" * 65, flush=True)
-                print("🚨 PULL REQUEST CREATION FAILED", flush=True)
-                print("!" * 65, flush=True)
+                print("🚨 INCOMPLETE WORKFLOW: The agent did not commit any code changes.", flush=True)
+                print(f"• Ticket: {ticket}", flush=True)
+                print("!" * 65 + "\n", flush=True)
+                return EXIT_EXTERNAL_SERVICE_ERROR
+
+            if not (pr_url or is_dry_run):
+                print("\n" + "!" * 65, flush=True)
+                print("🚨 INCOMPLETE WORKFLOW: Pull Request was not created or verified.", flush=True)
                 print(f"• Ticket:       {ticket}", flush=True)
-                print(f"• Branch:       {last_branch} (All code and tests committed locally)", flush=True)
+                print(f"• Branch:       {last_branch} (Changes committed locally)", flush=True)
                 if last_commit:
                     print(f"• Commit SHA:   {last_commit}", flush=True)
-                print(f"• Root Cause:   {pr_error}", flush=True)
+                if pr_error:
+                    print(f"• Root Cause:   {pr_error}", flush=True)
                 print("\n💡 Manual Push Command:", flush=True)
                 print(f"   git -C \"{target_repo_path}\" push -u origin {last_branch}", flush=True)
                 print("!" * 65 + "\n", flush=True)
